@@ -1,81 +1,96 @@
-# Semantic Segmentation of Mechanical Parts
+# Semantic Segmentation of Mechanical Parts (U-Net, PyTorch)
 
-A PyTorch semantic-segmentation project for identifying six types of mechanical parts at pixel level.
+![tests](https://github.com/AD010Si/semantic-segmentation/actions/workflows/ci.yml/badge.svg)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
+
+Pixel-level segmentation of six kinds of mechanical parts in cluttered 384×384 RGB photos. A from-scratch U-Net reaches **0.974 mean Dice** on a held-out split. The model can be exported to ONNX for deployment.
+
+<p align="center"><img src="results/validation_prediction.png" width="900" alt="Validation image, ground-truth mask and model prediction side by side"></p>
+
+*Held-out validation image (left), ground truth (middle), prediction after TTA and cleanup (right).*
 
 ## Results
 
 | Pipeline | Validation mean Dice |
 |---|---:|
 | U-Net | **0.9721** |
-| U-Net + TTA + connected-component cleanup | **0.9740** |
+| U-Net + 6-view TTA + connected-component cleanup | **0.9740** |
 
-The final validation result was obtained on a held-out set of **301 images** from the 2,000 labelled training images.
+Held-out set: **301 of the 2,000** labelled images, stratified by background material and clutter. Metric: mean Dice over every (image, class) pair, as defined by the competition.
 
 ## Problem
 
-Each 384×384 RGB image may contain several mechanical parts on different backgrounds. Every pixel is classified as:
-
-- Background
-- `hex_nut`
-- `washer`
-- `bolt`
-- `ball_bearing`
-- `spring`
-- `o_ring`
-
-The competition evaluates predictions using mean Dice across image/class pairs.
+Each image contains several parts on varied backgrounds. Every pixel is one of 7 classes: background, `hex_nut`, `washer`, `bolt`, `ball_bearing`, `spring`, `o_ring`. Thin structures such as spring coils and o-ring rims are the hard cases.
 
 ## Approach
 
-### Data validation
-The notebook verifies the competition's RLE convention, checks RLE round-trips, correctly parses class names containing underscores, and confirms that PNG masks agree with masks reconstructed from the training CSV.
+| Step | What & why |
+|---|---|
+| **Data checks** | Verified the column-major RLE convention with a round-trip test. Parsed `ImageId_ClassId` keys against known class names, since `hex_nut`, `ball_bearing` and `o_ring` break a naive split on the last `_`. Confirmed PNG masks match masks rebuilt from the CSV. |
+| **Split** | 1,699 train / 301 validation, stratified by background material × number of parts. |
+| **Augmentation** | Synchronized random horizontal/vertical flips and 90° rotations of image and mask. |
+| **Model** | U-Net written from scratch: 4 encoder stages, bottleneck, 4 decoder stages, skip connections; **7.8 M parameters**. |
+| **Loss** | 50/50 Cross-Entropy + Soft Dice: Dice directly rewards overlap on small and thin classes. |
+| **Training** | 25 epochs, batch 16, Adam (lr 1e-3), cosine annealing, best epoch kept by validation Dice. |
+| **TTA** | Average softmax over 6 views (identity, 2 flips, 3 rotations), mapped back to the original orientation. |
+| **Post-processing** | Remove connected blobs under 15 px per class to suppress specks. |
+| **Submission** | Column-major RLE, validated for key order, run bounds, overlap and round-trip. |
 
-### Train/validation split
-The 2,000 labelled images are split into **1,699 training** and **301 validation** images while approximately preserving background-material and scene-clutter distributions.
+## Deployment: ONNX export and latency
 
-### Data augmentation
-Training images and masks receive synchronized random horizontal flips, vertical flips, and 90° rotations.
+`scripts/export_onnx.py` exports the network to ONNX (dynamic batch) and asserts the ONNX Runtime output matches PyTorch. `scripts/benchmark.py` measures latency. Latency depends only on the architecture, not on the trained weights, so the benchmark runs without the dataset.
 
-### U-Net
-A U-Net is implemented from scratch in PyTorch with four encoder stages, a bottleneck, four decoder stages, convolution/BatchNorm/ReLU blocks, max pooling, transposed-convolution upsampling, and skip connections.
+Measured on a laptop CPU (Intel Core i3-6006U, 4 threads, 384×384 input, median of 15 runs):
 
-### Loss
-Training uses an equal-weight combination of **Cross-Entropy Loss** and **Soft Dice Loss**.
+| Runtime | Single view (ms) | FPS | 6-view TTA (ms) |
+|---|---:|---:|---:|
+| PyTorch (eager) | 677 | 1.5 | 4,335 |
+| ONNX Runtime | 518 | 1.9 | 3,131 |
 
-### Training
-- Epochs: 25
-- Batch size: 16
-- Optimizer: Adam
-- Initial learning rate: `1e-3`
-- Scheduler: cosine annealing
-- Best checkpoint selected by validation mean Dice
-
-### Test-Time Augmentation
-Six orientations are evaluated at inference time: original, horizontal flip, vertical flip, and 90°/180°/270° rotations. Predictions are transformed back and averaged.
-
-### Post-processing
-Connected components smaller than 15 pixels are removed from foreground classes to suppress isolated prediction noise.
-
-### Submission
-Final masks are converted to the competition's column-major RLE format and written to `submission.csv`.
+ONNX Runtime is about **1.3× faster** than eager PyTorch on the same CPU. TTA costs roughly 6× the single-view time, so it suits offline scoring rather than real-time use. A GPU and TensorRT FP16/INT8 build is the next step for real-time edge inference (see *Next steps*).
 
 ## Repository structure
 
 ```text
 semantic-segmentation/
-├── README.md
-├── semantic_segmentation_portfolio.ipynb
-├── requirements.txt
-├── .gitignore
-└── results/
-    └── validation_prediction.png
+├── semantic_segmentation.ipynb   # full narrative with outputs from the original Kaggle GPU run
+├── src/segparts/
+│   ├── config.py      # classes, image size, dataset paths
+│   ├── metrics.py     # mean Dice, column-major RLE, ImageId_ClassId parsing
+│   ├── data.py        # Dataset, stratified split, augmentation
+│   ├── model.py       # U-Net
+│   ├── losses.py      # CE + soft Dice
+│   ├── train.py       # training loop, validation
+│   └── inference.py   # TTA, blob cleanup, submission writing + validation
+├── scripts/
+│   ├── train.py        # train and save the best checkpoint
+│   ├── predict.py      # TTA inference -> validated submission.csv
+│   ├── export_onnx.py  # ONNX export + PyTorch/ONNX parity check
+│   └── benchmark.py    # PyTorch vs ONNX Runtime latency
+├── tests/              # RLE, metric, model, TTA, cleanup, submission, ONNX parity (run in CI)
+└── results/validation_prediction.png
 ```
 
-## Dataset setup
+## Quick start
 
-The dataset is intentionally **not included** in this repository.
+```bash
+git clone https://github.com/AD010Si/semantic-segmentation && cd semantic-segmentation
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install pytest
 
-Use:
+pytest -q                                          # no data or GPU needed
+python scripts/benchmark.py --threads 4            # latency, no data needed
+
+# with the competition data in data/ (layout below)
+python scripts/train.py --data-dir data --epochs 25
+python scripts/predict.py --data-dir data --weights outputs/unet_final.pt
+python scripts/export_onnx.py --weights outputs/unet_final.pt --out outputs/unet.onnx
+```
+
+### Dataset layout
+
+The competition dataset is **not included**. Put it in `data/` or set `SEGMENTATION_DATA_DIR`:
 
 ```text
 data/
@@ -88,41 +103,20 @@ data/
     └── images/
 ```
 
-The notebook defaults to `data/`. For another location:
+Trained weights are not committed (generated artefact). The notebook keeps the outputs of the original GPU run on Kaggle, so its printed paths start with `/kaggle/`.
 
-```bash
-export SEGMENTATION_DATA_DIR=/path/to/Dataset
-```
+## Limitations
 
-## Installation
+- Single train/validation split and a single seed. Differences of about 0.001 Dice are within run-to-run noise.
+- The best epoch is chosen on the same validation set that is reported, which makes the scores slightly optimistic.
+- The latency figures are CPU-only. GPU and TensorRT numbers have not been measured yet.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-jupyter lab
-```
+## Next steps
 
-Open `semantic_segmentation_portfolio.ipynb`.
+- TensorRT FP16/INT8 engine on a GPU / NVIDIA Jetson, reporting accuracy vs speed.
+- A lighter encoder (e.g. MobileNet or `base=16`) to trade Dice for real-time FPS.
+- K-fold training to get a variance estimate on the Dice score.
 
-## Reproducibility
+## License
 
-The notebook contains the executed training/validation results from the original experiment. Re-running training requires the competition dataset and a suitable PyTorch environment; GPU execution is recommended.
-
-The trained model weights are intentionally not included because they are generated artifacts.
-
-## Skills demonstrated
-
-- PyTorch
-- Semantic segmentation
-- U-Net
-- Custom Dataset/DataLoader
-- Image augmentation
-- Multi-class pixel classification
-- Dice-based evaluation
-- Custom differentiable loss
-- Learning-rate scheduling
-- Test-time augmentation
-- Connected-component post-processing
-- RLE submission generation
-- Validation and sanity checks
+MIT, see [LICENSE](LICENSE).

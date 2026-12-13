@@ -1,0 +1,9 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+numpy
+pandas
+Pillow
+opencv-python-headless
+onnx
+onnxruntime
+pytest
